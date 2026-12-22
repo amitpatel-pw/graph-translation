@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graph Anuvaad: maths image translator</title>
+<style>
+:root{--bg:#eef3f2;--card:#fff;--ink:#14302e;--line:#b9ccc9;--go:#0b6e69;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10201f;--card:#182d2b;--ink:#e3efed;--line:#355350;--go:#2a9d95;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,"Noto Sans Devanagari",sans-serif}
+main{max-width:900px;margin:auto;padding:16px}h1{margin:0;font-size:24px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;align-items:center}
+button,select,input[type=text],.file{font:inherit;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+button.go{background:var(--go);color:#fff;border-color:var(--go)}button:disabled{opacity:.5}
+canvas{max-width:100%;border:1px solid var(--line);touch-action:none;cursor:crosshair;display:block}
+.row{display:flex;gap:6px;margin:6px 0;align-items:center}.row input[type=text]{flex:1;min-width:0}.row small{width:30%;overflow-wrap:anywhere}
+</style>
+</head>
+<body><main>
+<h1>Graph Anuvaad</h1>
+<div>DI graph aur maths image ka English ↔ Hindi anuvaad.</div>
+<div class="bar"><label class="file">Image chuno <input id="file" type="file" accept="image/*"></label>
+<select id="dir" aria-label="Bhasha"><option value="en|hi">English → Hindi</option><option value="hi|en">Hindi → English</option></select>
+<button id="go" class="go" disabled>Translate karo</button></div>
+<div class="bar"><label>Sharpness <input id="sharp" type="range" min="0" max="2" step="0.1" value="0.6"></label>
+<select id="pal" aria-label="Color"><option value="none">Original colors</option><option value="gray">Grayscale</option><option value="bw">Print (black & white)</option><option value="dark">Dark</option><option value="blue">Blue tone</option></select>
+<label>Graph color badlo <input id="hue" type="range" min="0" max="350" step="10" value="0"></label></div>
+<p id="msg" role="status">Pehle image chuno. Kisi hisse par drag karke use mita sakte ho ya naya text likh sakte ho (sirf apni ya permission wali images par).</p>
+<canvas id="cv" width="0" height="0"></canvas>
+<div id="list"></div>
+<div class="bar"><button id="undo">Aakhri box hatao</button><button id="save" class="go" disabled>PNG download karo</button></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),cv=$('cv'),ctx=cv.getContext('2d',{willReadFrequently:true});
+let base,sharpened,items=[],job=0;
+
+function unsharp(img,amt){
+  const {width:w,height:h,data:s}=img,o=new Uint8ClampedArray(s);
+  for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=(y*w+x)*4;
+    for(let c=0;c<3;c++){const k=i+c,blur=(s[k-4]+s[k+4]+s[k-w*4]+s[k+w*4])/4;o[k]=s[k]+(s[k]-blur)*amt}}
+  return new ImageData(o,w,h);
+}
+function recolor(d,pal,hue){
+  const a=hue*Math.PI/180,c=Math.cos(a),s=Math.sin(a);
+  const m=[.213+c*.787-s*.213,.715-c*.715-s*.715,.072-c*.072+s*.928,.213-c*.213+s*.143,.715+c*.285+s*.140,.072-c*.072-s*.283,.213-c*.213-s*.787,.715-c*.715+s*.715,.072+c*.928+s*.072];
+  for(let i=0;i<d.length;i+=4){let r=d[i],g=d[i+1],b=d[i+2];
+    if(hue)[r,g,b]=[m[0]*r+m[1]*g+m[2]*b,m[3]*r+m[4]*g+m[5]*b,m[6]*r+m[7]*g+m[8]*b];
+    const l=.299*r+.587*g+.114*b;
+    if(pal==='gray')r=g=b=l;
+    else if(pal==='bw')r=g=b=l>160?255:0;
+    else if(pal==='dark'){const k=255-2*l;r+=k;g+=k;b+=k}
+    else if(pal==='blue'){r=l*.85;g=l*.95;b=l*.6+102}
+    d[i]=r;d[i+1]=g;d[i+2]=b}
+}
+// Box ke bahar ke pixels se background, andar ke sabse alag pixels se text color
+function colors(c,b){
+  const x=Math.max(0,b.x-2),y=Math.max(0,b.y-2),w=Math.max(1,Math.min(c.canvas.width-x,b.w+4)),h=Math.max(1,Math.min(c.canvas.height-y,b.h+4));
+  const d=c.getImageData(x,y,w,h).data,edge=[[],[],[]];
+  for(let j=0;j<h;j++)for(let i=0;i<w;i++)if(!i||!j||i===w-1||j===h-1)for(let k=0;k<3;k++)edge[k].push(d[(j*w+i)*4+k]);
+  const bg=edge.map(a=>a.sort((p,q)=>p-q)[a.length>>1]);
+  const dist=i=>Math.abs(d[i]-bg[0])+Math.abs(d[i+1]-bg[1])+Math.abs(d[i+2]-bg[2]);
+  let max=0;for(let i=0;i<d.length;i+=4)max=Math.max(max,dist(i));
+  const sum=[0,0,0];let n=0;
+  for(let i=0;i<d.length;i+=4)if(max>60&&dist(i)>max*.7){for(let k=0;k<3;k++)sum[k]+=d[i+k];n++}
+  const fg=n?sum.map(v=>v/n|0):(bg[0]+bg[1]+bg[2]>380?[0,0,0]:[255,255,255]);
+  return {bg:`rgb(${bg})`,fg:`rgb(${fg})`};
+}
+function render(){
+  if(!base)return;
+  const amt=+$('sharp').value;
+  if(!sharpened||sharpened.amt!==amt)sharpened={amt,img:unsharp(base,amt)};
+  ctx.putImageData(sharpened.img,0,0);
+  for(const it of items){
+    if(!it.on)continue;
+    const {x,y,w,h}=it;ctx.fillStyle=it.bg;ctx.fillRect(x-2,y-2,w+4,h+4);
+    let size=Math.max(8,h*.85);
+    const font=()=>ctx.font=`${size}px "Noto Sans Devanagari",system-ui,sans-serif`;
+    font();while(size>8&&ctx.measureText(it.out).width>w*1.1){size--;font()}
+    ctx.fillStyle=it.fg;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(it.out,x+w/2,y+h/2,w*1.15);
+  }
+  const pal=$('pal').value,hue=+$('hue').value;
+  if(pal!=='none'||hue){const img=ctx.getImageData(0,0,cv.width,cv.height);recolor(img.data,pal,hue);ctx.putImageData(img,0,0)}
+}
+// Door-door ke labels (jaise axis ke saal) ko alag box banao
+function segments(words){
+  const out=[];let cur;
+  for(const w of words){
+    if(w.confidence<40||!w.text.trim())continue;
+    const b=w.bbox,h=b.y1-b.y0;
+    if(cur&&b.x0-cur.x1<h*1.2){cur.text+=' '+w.text;cur.x1=b.x1;cur.y0=Math.min(cur.y0,b.y0);cur.y1=Math.max(cur.y1,b.y1)}
+    else out.push(cur={text:w.text,...b});
+  }
+  return out.map(s=>({src:s.text,x:s.x0,y:s.y0,w:s.x1-s.x0,h:s.y1-s.y0}));
+}
+const needs=(t,from)=>from==='en'?/[A-Za-z]{2,}/.test(t):/[\u0904-\u0939]/.test(t);
+async function translate(q,from,to){
+  try{
+    const r=await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${from}&tl=${to}&dt=t&q=${encodeURIComponent(q)}`);
+    if(!r.ok)throw 0;
+    return (await r.json())[0].map(p=>p[0]).join('');
+  }catch{
+    const r=await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=${from}|${to}`);
+    const j=await r.json();
+    if(!r.ok||+j.responseStatus!==200)throw new Error('translation service busy');
+    return j.responseData.translatedText;
+  }
+}
+function list(){
+  $('list').replaceChildren(...items.map(it=>{
+    const row=document.createElement('div');row.className='row';
+    const on=Object.assign(document.createElement('input'),{type:'checkbox',checked:it.on,ariaLabel:'Badlo'});
+    const s=document.createElement('small');s.textContent=it.src||'(naya box)';
+    const t=Object.assign(document.createElement('input'),{type:'text',value:it.out,ariaLabel:'Naya text'});
+    on.onchange=()=>{it.on=on.checked;render()};
+    t.oninput=()=>{it.out=t.value;it.on=on.checked=true;render()};
+    row.append(on,s,t);return row;
+  }));
+}
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try{
+    const bm=await createImageBitmap(f);
+    // chhoti image 2x-3x badi, bahut badi image chhoti
+    const k=Math.min(Math.max(1,Math.min(3,1600/bm.width)),2400/Math.max(bm.width,bm.height));
+    cv.width=Math.round(bm.width*k);cv.height=Math.round(bm.height*k);
+    ctx.fillStyle='#fff';ctx.fillRect(0,0,cv.width,cv.height);ctx.imageSmoothingQuality='high';
+    ctx.drawImage(bm,0,0,cv.width,cv.height);
+    base=ctx.getImageData(0,0,cv.width,cv.height);sharpened=null;items=[];job++;
+    list();render();$('go').disabled=$('save').disabled=false;$('msg').textContent='Ab Translate karo dabao.';
+  }catch{$('msg').textContent='Ye image khul nahi payi. PNG ya JPG try karo.'}
+};
+$('go').onclick=async()=>{
+  const id=++job,[from,to]=$('dir').value.split('|'),say=t=>$('msg').textContent=t;
+  let worker;$('go').disabled=true;
+  try{
+    say('Text padha ja raha hai (pehli baar thoda time lagega)…');
+    worker=await Tesseract.createWorker(from==='en'?'eng':['hin','eng']);
+    await worker.setParameters({tessedit_pageseg_mode:'11'});
+    const src=document.createElement('canvas');src.width=cv.width;src.height=cv.height;
+    const sc=src.getContext('2d',{willReadFrequently:true});sc.putImageData(unsharp(base,+$('sharp').value),0,0);
+    const {data}=await worker.recognize(src);
+    const found=data.lines.flatMap(l=>segments(l.words)).filter(s=>needs(s.src,from));
+    let failed=0;
+    for(const [n,s] of found.entries()){
+      say(`Translate ho raha hai ${n+1}/${found.length}`);
+      Object.assign(s,colors(sc,s));
+      try{s.out=await translate(s.src,from,to);s.on=true}catch{s.out=s.src;s.on=false;failed++}
+    }
+    if(id!==job)return; // beech me nayi image chun li
+    items=found;list();render();
+    say(!found.length?'Koi text nahi mila. Box drag karke khud likh sakte ho.':failed?`${failed} text translate nahi hue. Unhe neeche khud likho.`:'Ho gaya. Neeche har text check karke sudhar lo.');
+  }catch(err){say('Kaam nahi hua: internet check karke dobara try karo. ('+(err.message||err)+')')}
+  finally{worker&&worker.terminate();$('go').disabled=false}
+};
+let start;
+const pos=e=>{const r=cv.getBoundingClientRect(),c=(v,m)=>Math.round(Math.max(0,Math.min(m,v)));return {x:c((e.clientX-r.left)*cv.width/r.width,cv.width),y:c((e.clientY-r.top)*cv.height/r.height,cv.height)}};
+cv.onpointerdown=e=>{start=pos(e);cv.setPointerCapture(e.pointerId)};
+cv.onpointerup=e=>{
+  if(!start||!base)return;
+  const p=pos(e),b={x:Math.min(p.x,start.x),y:Math.min(p.y,start.y),w:Math.abs(p.x-start.x),h:Math.abs(p.y-start.y)};start=null;
+  if(b.w<8||b.h<8)return;
+  ctx.putImageData(base,0,0);
+  items.push({...b,...colors(ctx,b),src:'',out:'',on:true});list();render();
+};
+for(const id of ['sharp','pal','hue'])$(id).oninput=render;
+$('undo').onclick=()=>{items.pop();list();render()};
+$('save').onclick=()=>cv.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='anuvaad.png';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)});
+</script>
+</body></html>
